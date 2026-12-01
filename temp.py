@@ -1,0 +1,359 @@
+# =====================================================================
+# v12: run on dev, compare with v11, bucket the disagreements, run on test once
+# Paste each "# %%" block into its own cell of the sNPS_PS_Validation notebook, in order.
+#
+# Needs in the notebook (all already there from the earlier tests):
+#   scored_u, OUTPUT_DIR, BINARY_PATH, USER_DATA_DIR, PSRunner, the pipeline functions
+#   (load_library, apply_library, score_predictions, run_ps_pipeline, normalize_verbatim, _d, SUBDRIVER_TO_DRIVER)
+#   `rerun` = the re-run set built by cell 7 of pre_v12_checks.py (run that cell first)
+# Files: sNPS_verbatim_tagging_prompt_v12.md next to the notebook (built by apply_v12_edits.py)
+#
+# Rules of the exercise
+#   - v11 rows in the library are the frozen baseline. v12 rows are added beside them.
+#   - Tune on DEV only. If you edit the prompt, change PV (v12b, v12c ...) so rows never mix.
+#   - TEST is run once, with the final prompt. That is the number you report.
+# =====================================================================
+
+
+# %% 0. Settings and safety checks (run once per kernel)
+import contextlib
+import hashlib
+import io
+
+import numpy as np
+import pandas as pd
+from IPython.display import display
+
+PROMPT_V12 = "sNPS_verbatim_tagging_prompt_v12.md"
+PV, PV_BASE = "v12", "v11"
+V12_JSONL = OUTPUT_DIR / f"ps_snps_{PV}.txt"
+MD5_FILE = OUTPUT_DIR / f"{PV}_prompt.md5"
+
+EXAMPLE_TEXTS = ["The customer service team was courteous", "客服同事好有禮貌"]   # the two worked examples in v12
+SERVICE_RE = r"客戶服務|客服|customer service"
+ATTITUDE_RE = r"服務態度|服务态度"
+MDRI_SHARE = 0.8        # MDRi counts as inconsistent on a text when its most common tag set covers < 80% of that text + context
+
+GROUPS = {"1.11": "B", "1.14": "B", "1.15": "B", "1.2": "B", "2.1": "J", "2.3": "J", "2.5": "J"}   # merged grain
+# disagreement families that need a ruling (a disagreement counts when every differing code is inside one family)
+FAMILIES = [("ruling: card 3.3/3.6", {"3.3", "3.6"}),
+            ("ruling: staff 4.1/4.3", {"4.1", "4.3"}),
+            ("ruling: 5.2 convention", {"5.2", "1.2", "2.5"}),
+            ("ruling: brand 1.11/1.14/1.15/1.2", {"1.11", "1.14", "1.15", "1.2"})]
+ORDER = ["agree", "prompt error", "ruling: brand 1.11/1.14/1.15/1.2", "ruling: 5.2 convention",
+         "ruling: staff 4.1/4.3", "ruling: card 3.3/3.6", "MDRi inconsistent", "unexplained"]
+
+assert "rerun" in globals(), "Run cell 7 of pre_v12_checks.py first (it builds `rerun`)."
+prompt_text = open(PROMPT_V12, encoding="utf-8").read()
+assert "T00015" in prompt_text and "(v12)" in prompt_text, "this is not the v12 prompt file"
+print("prompt md5:", hashlib.md5(prompt_text.encode("utf-8")).hexdigest())
+
+
+def to_drv(tags):
+    return {SUBDRIVER_TO_DRIVER[c] for c in _d(tags) if c in SUBDRIVER_TO_DRIVER}
+
+
+def merge_grain(tags):
+    return {GROUPS.get(c, c) for c in _d(tags)}
+
+
+# responses, keyed to the re-run set (group = service / control, split = dev / test; NaN = not re-run)
+RR = (rerun.assign(_c=rerun["no_qtn_detail"].fillna("").astype(str).str.strip())
+      [["_k", "_c", "group", "split"]].drop_duplicates(["_k", "_c"]))
+S = scored_u.copy()
+S["_k"] = S["verbatim"].map(normalize_verbatim)
+S["_c"] = S["no_qtn_detail"].fillna("").astype(str).str.strip()
+S = S.merge(RR, on=["_k", "_c"], how="left").reset_index(drop=True)
+assert len(S) == len(scored_u), "the merge changed the number of rows"
+
+# MDRi's own consistency on each text + context (needs >= 3 responses); NaN where it cannot be judged
+_m = S["mdri_drivers"].apply(lambda x: frozenset(_d(x)))
+_g = pd.DataFrame({"_k": S["_k"], "_c": S["_c"], "m": _m})
+_n = _g.groupby(["_k", "_c"])["m"].transform("size")
+_top = _g.groupby(["_k", "_c"])["m"].transform(lambda s: s.value_counts().iloc[0])
+S["mdri_share"] = (_top / _n).where(_n >= 3)
+
+# the worked examples must not be real verbatims
+real = set(S["_k"].str.lower())
+bad = [e for e in EXAMPLE_TEXTS if normalize_verbatim(e).lower() in real]
+assert not bad, f"a worked example in the prompt is also a real verbatim, rewrite it: {bad}"
+
+print(S.groupby(["group", "split"], dropna=False).size().unstack())
+
+
+# %% 1. DEV run: tags the dev keys with v12 (adds v12 rows to the library, v11 stays)
+def run_split(split_name):
+    u = S[S["split"] == split_name].drop_duplicates(["_k", "_c"])[["verbatim", "no_qtn", "no_qtn_detail"]]
+    print(f"{split_name}: {len(u)} unique keys, about {len(u) / 50 * 48 / 3600:.1f} hours at 48 s per 50 keys")
+    runner = PSRunner(BINARY_PATH, output_path=V12_JSONL, user_data_dir=USER_DATA_DIR)
+    _, flagged = run_ps_pipeline(u, PROMPT_V12, runner, prompt_version=PV)
+    return flagged
+
+
+flagged_dev = run_split("dev")
+MD5_FILE.write_text(hashlib.md5(prompt_text.encode("utf-8")).hexdigest())     # remembers which prompt ran on dev
+flagged_dev
+
+
+# %% 2. Helpers for the comparison (definitions only)
+def with_tags(rows, pv, lib):
+    with contextlib.redirect_stdout(io.StringIO()):          # apply_library warns about every untagged row
+        return apply_library(rows, lib, pv)
+
+
+def score(rows, pv, lib):
+    return score_predictions(with_tags(rows, pv, lib))
+
+
+def odd_one_out(tagged):
+    """(text, context) pairs whose PS codes differ from the text's most common PS codes across banks.
+    Bank NPS only: there the context is the bank, which must never change a code. Journey, Product and Channel
+    contexts can legitimately differ (the codeframe defines some codes by question), so they are not judged here.
+    Only the deviating contexts count as inconsistent; 3.1/3.4 are ignored because context may decide those."""
+    d = tagged[tagged["llm_tags"].notna() & tagged["no_qtn"].eq("Bank NPS")].copy()
+    d["_p"] = d["llm_tags"].apply(lambda x: frozenset(set(_d(x)) - {"3.1", "3.4"}))
+    odd = set()
+    for k, g in d.groupby("_k"):
+        if g["_c"].nunique() < 2 or g["_p"].nunique() < 2:
+            continue
+        modal = g["_p"].value_counts().index[0]
+        odd |= set(zip(g.loc[g["_p"] != modal, "_k"], g.loc[g["_p"] != modal, "_c"]))
+    return odd
+
+
+def buckets(s, odd):
+    """One label per response. Order matters: prompt error first, then rulings, then MDRi noise, then the rest."""
+    t = [set(_d(x)) for x in s["mdri_drivers"]]
+    p = [set(_d(x)) for x in s["llm_tags"]]
+    is_cs = s["verbatim"].str.contains(SERVICE_RE, case=False, regex=True).values
+    is_att = s["verbatim"].str.contains(ATTITUDE_RE, regex=True).values
+    flip = [(k, c) in odd for k, c in zip(s["_k"], s["_c"])]
+    share = s["mdri_share"].values
+    out = []
+    for i, (a, b) in enumerate(zip(t, p)):
+        if a == b:
+            out.append("agree")
+            continue
+        wrong_service = "4.1" in a and "4.1" not in b and "2.5" in b      # staff theme tagged as general service
+        if (is_cs[i] or is_att[i]) and wrong_service:
+            out.append("prompt error")
+            continue
+        if flip[i]:
+            out.append("prompt error")                                    # same text, different codes by context
+            continue
+        d = a ^ b
+        fam = next((name for name, f in FAMILIES if d <= f and (name != "ruling: 5.2 convention" or "5.2" in d)), None)
+        if fam:
+            out.append(fam)
+            continue
+        out.append("MDRi inconsistent" if share[i] < MDRI_SHARE else "unexplained")
+    return pd.Series(out, index=s.index)
+
+
+def waterfall(s, odd):
+    b = buckets(s, odd)
+    return (b.value_counts(normalize=True).reindex(ORDER).fillna(0) * 100).round(1)
+
+
+def say(name, w):
+    ruling = w[[i for i in ORDER if i.startswith("ruling")]].sum() + w["MDRi inconsistent"]
+    print(f"{name}: agreement {w['agree']}% | prompt error {w['prompt error']}% | "
+          f"unclear ruling {ruling:.1f}% (of which MDRi inconsistent {w['MDRi inconsistent']}%) | "
+          f"unexplained {w['unexplained']}%")
+
+
+# %% 3. Compare v12 with v11 on one half (dev while tuning; test once at the end)
+def compare(split_name):
+    lib = load_library()
+    rows = S[S["split"] == split_name].reset_index(drop=True)
+    ok = (score(rows, PV_BASE, lib)["llm_tags"].notna() & score(rows, PV, lib)["llm_tags"].notna()).values
+    if not ok.all():     # rejected or not-yet-run keys must not count as "wrong"
+        print(f"{int((~ok).sum())} of {len(rows)} {split_name} responses lack {PV_BASE} or {PV} tags (rejected or not run): left out")
+    rows = rows[ok].reset_index(drop=True)
+    sa, sb = score(rows, PV_BASE, lib), score(rows, PV, lib)
+
+    def per_response(s):
+        return pd.DataFrame({
+            "exact": s["exact_match"].values,
+            "merged": [merge_grain(a) == merge_grain(b) for a, b in zip(s["mdri_drivers"], s["llm_tags"])],
+            "driver": [to_drv(a) == to_drv(b) for a, b in zip(s["mdri_drivers"], s["llm_tags"])],
+            "group": rows["group"].values})
+    A, B = per_response(sa), per_response(sb)
+    tab = pd.concat({PV_BASE: A.groupby("group").mean(), PV: B.groupby("group").mean()}, axis=1).round(3)
+    tab[("n", "responses")] = A.groupby("group").size()
+    print(f"--- {split_name}: service = the slice the fix targets, control = should not move")
+    display(tab)
+    print(f"fixed (v11 wrong, v12 right): {int(((A.exact == 0) & (B.exact == 1)).sum())} | "
+          f"broken (v11 right, v12 wrong): {int(((A.exact == 1) & (B.exact == 0)).sum())}")
+
+    cs = rows["verbatim"].str.contains(SERVICE_RE, case=False, regex=True).values
+
+    def rate(tags, code):
+        return round(float(np.mean([code in _d(x) for x in tags[cs]])), 3)
+    display(pd.DataFrame({"mdri": {"4.1": rate(sa["mdri_drivers"], "4.1"), "2.5": rate(sa["mdri_drivers"], "2.5")},
+                          PV_BASE: {"4.1": rate(sa["llm_tags"], "4.1"), "2.5": rate(sa["llm_tags"], "2.5")},
+                          PV: {"4.1": rate(sb["llm_tags"], "4.1"), "2.5": rate(sb["llm_tags"], "2.5")}})
+            .rename_axis("customer-service responses, share tagged").round(3))
+
+    rr = S[S["group"].notna()]                                   # compare on the same keys for both versions
+    t12 = with_tags(rr, PV, lib)
+    has12 = t12["llm_tags"].notna().values
+    fa = odd_one_out(with_tags(rr, PV_BASE, lib)[has12])
+    fb = odd_one_out(t12[has12])
+    print(f"texts with a context that gets different codes from the rest (re-run keys): "
+          f"{PV_BASE} {len({k for k, _ in fa})} -> {PV} {len({k for k, _ in fb})}")
+    print("disagreement buckets on this half, % of responses")
+    display(pd.DataFrame({PV_BASE: waterfall(sa, fa), PV: waterfall(sb, fb)}))
+
+
+compare("dev")
+
+
+# %% 4. TEST run (once, with the frozen prompt) and the same comparison
+frozen = MD5_FILE.read_text().strip()
+assert hashlib.md5(open(PROMPT_V12, encoding="utf-8").read().encode("utf-8")).hexdigest() == frozen, \
+    "the prompt changed since the dev run: give it a new PV (v12b ...) and re-run dev first"
+flagged_test = run_split("test")
+display(flagged_test)
+compare("test")
+
+
+# %% 5. The headline numbers for the write-up (full population, v12 shown as an estimate)
+# v12 tags exist only for the re-run keys. Everywhere else the v11 tags stand in. This assumes v12 = v11 outside the
+# service keys, which the control keys check, and it is conservative where the new context rule would also have helped.
+lib = load_library()
+s11 = with_tags(S, PV_BASE, lib)
+s12 = with_tags(S, PV, lib)
+hybrid = s11.copy()
+hybrid["llm_tags"] = s12["llm_tags"].where(s12["llm_tags"].notna(), s11["llm_tags"])
+n_missing = int(hybrid["llm_tags"].isna().sum())
+if n_missing:
+    print(f"Warning: {n_missing} responses have neither {PV} nor {PV_BASE} tags; they count as disagreement below")
+sc11, sc12 = score_predictions(s11), score_predictions(hybrid)
+w11 = waterfall(sc11, odd_one_out(s11))
+w12 = waterfall(sc12, odd_one_out(hybrid))
+display(pd.DataFrame({f"{PV_BASE} (internal)": w11, f"{PV} (estimate)": w12}))
+say(PV_BASE, w11)
+say(PV, w12)
+
+
+def delta_estimate(n_boot=2000, seed=0):
+    """v12 minus v11 exact match over the whole population, measured on the TEST half only (the dev half was tuned on)."""
+    rows = S[S["split"] == "test"].reset_index(drop=True)
+    d = pd.DataFrame({"delta": score(rows, PV, lib)["exact_match"].values - score(rows, PV_BASE, lib)["exact_match"].values,
+                      "group": rows["group"].values, "key": (rows["_k"] + "||" + rows["_c"]).values})
+    share_svc = float((S["group"] == "service").mean())          # service responses; everything else follows the control keys
+    per = {g: d[d["group"] == g].groupby("key")["delta"].agg(["sum", "size"]) for g in ("service", "control")}
+
+    def est(parts):
+        m = {g: p["sum"].sum() / p["size"].sum() for g, p in parts.items()}
+        return share_svc * m["service"] + (1 - share_svc) * m["control"]
+    rng = np.random.default_rng(seed)
+    boots = [est({g: p.iloc[rng.integers(0, len(p), len(p))] for g, p in per.items()}) for _ in range(n_boot)]
+    return est(per), *np.percentile(boots, [5, 95])
+
+
+pt, lo, hi = delta_estimate()
+base = float(sc11["exact_match"].mean())
+print(f"{PV_BASE} exact {base:.1%} -> {PV} estimate {base + pt:.1%} (change {pt * 100:+.1f} points, 90% range {lo * 100:+.1f} to {hi * 100:+.1f})")
+
+
+# %% 6. Check the buckets with people (the buckets are rules on code pairs, not verdicts)
+def review_sample(s, odd, per_bucket=40, seed=1):
+    b = buckets(s, odd)
+    d = s.assign(bucket=b)
+    d = d[d["bucket"] != "agree"]
+    parts = [g.sample(min(per_bucket, len(g)), random_state=seed) for _, g in d.groupby("bucket")]
+    out = pd.concat(parts)[["bucket", "verbatim", "no_qtn_detail", "mdri_drivers", "llm_tags"]]
+    out["reviewer_verdict"] = ""        # fill in: PS wrong | MDRi wrong | both defensible
+    return out
+
+
+path = OUTPUT_DIR / f"{PV}_bucket_review.csv"
+review_sample(hybrid, odd_one_out(hybrid)).to_csv(path, index=False, encoding="utf-8-sig")
+print("review file:", path, "(contains verbatims: keep it local)")
+
+# after two people have filled reviewer_verdict:
+# r = pd.read_csv(path); display(pd.crosstab(r["bucket"], r["reviewer_verdict"], normalize="index").round(2))
+# What good looks like: "prompt error" -> mostly "PS wrong"; "ruling: ..." -> mostly "both defensible";
+# "MDRi inconsistent" -> mostly "MDRi wrong" or "both defensible"; "unexplained" -> a mix, and the share to shrink next.
+
+
+# %% 7. 3.3 vs 3.6 by survey question (uses the v11 tags in scored_u; the codeframe defines 3.3 per question)
+# Bank NPS: rewards as part of overall value | Journey: effort to manage / register / redeem | Channel: finding or using rewards digitally
+t33 = [("3.3" in _d(a)) for a in S["mdri_drivers"]]
+p33 = [("3.3" in _d(b)) for b in S["llm_tags"]]
+view = S.assign(mdri_33=t33, ps_33=p33)
+display(view[view["mdri_33"]].groupby("no_qtn").agg(mdri_3_3=("mdri_33", "size"), ps_also_3_3=("ps_33", "mean")).round(3))
+swap = [("3.3" in _d(a)) and ("3.6" in _d(b)) and ("3.3" not in _d(b)) and ("3.6" not in _d(a))
+        for a, b in zip(S["mdri_drivers"], S["llm_tags"])]
+x = S[swap]
+print("MDRi 3.3 -> PS 3.6, by survey question:")
+display(x.groupby("no_qtn").size())
+for label, pat in [("quota", r"額度|限額|额度|限额"), ("miles", r"miles|里數|里数|哩"),
+                   ("instalment", r"分期"), ("merchant acceptance", r"商戶|商户|接受")]:
+    sub = x[x["verbatim"].str.contains(pat, case=False, regex=True)]
+    print(f"--- {label}: {len(sub)} of those responses")
+    display(sub.groupby("no_qtn").size())
+
+
+# %% 8. Inspect one half: what v12 fixed and broke, and what sits in "unexplained" (no PS calls, a minute to run)
+from collections import Counter
+
+
+def inspect_half(split_name="dev", n_show=25, seed=0):
+    lib = load_library()
+    rows = S[S["split"] == split_name].reset_index(drop=True)
+    ok = (score(rows, PV_BASE, lib)["llm_tags"].notna() & score(rows, PV, lib)["llm_tags"].notna()).values
+    rows = rows[ok].reset_index(drop=True)                     # same order of steps as compare()
+    sa, sb = score(rows, PV_BASE, lib).reset_index(drop=True), score(rows, PV, lib).reset_index(drop=True)
+    assert len(sa) == len(sb) == len(rows) and (sa["verbatim"].values == sb["verbatim"].values).all(), \
+        "v11 and v12 rows are not lined up"
+    t = [set(_d(x)) for x in sa["mdri_drivers"]]
+    p11 = [set(_d(x)) for x in sa["llm_tags"]]
+    p12 = [set(_d(x)) for x in sb["llm_tags"]]
+    e11, e12 = sa["exact_match"].astype(int).values, sb["exact_match"].astype(int).values
+    fixed = [int(i) for i in np.where((e11 == 0) & (e12 == 1))[0]]      # same definition as compare()
+    broken = [int(i) for i in np.where((e11 == 1) & (e12 == 0))[0]]
+    chk = [i for i in range(len(t)) if (p11[i] == t[i]) != bool(e11[i])]
+    if chk:
+        print(f"warning: exact_match and a plain set comparison disagree on {len(chk)} v11 rows (e.g. sentiment-blind or "
+              "normalisation differences); the counts above follow exact_match, as in compare()")
+
+    def codes(idx, pred):       # +X = PS tagged X and MDRi did not | -X = MDRi has X and PS missed it
+        c = Counter()
+        for i in idx:
+            c.update("+" + k for k in pred[i] - t[i])
+            c.update("-" + k for k in t[i] - pred[i])
+        return pd.Series(c, dtype=int)
+    tab = pd.concat({"fixed by v12": codes(fixed, p11), "broken by v12": codes(broken, p12)}, axis=1).fillna(0).astype(int)
+    tab["net"] = tab.iloc[:, 0] - tab.iloc[:, 1]
+    tab = tab.sort_values("net")
+    print(f"{split_name}: {len(fixed)} fixed | {len(broken)} broken. By code (worst first, then best):")
+    display(pd.concat([tab.head(8), tab.tail(8)]).loc[lambda d: ~d.index.duplicated()])
+    print("a sample of the BROKEN responses (v11 matched MDRi, v12 does not):")
+    display(sb.iloc[broken][["verbatim", "no_qtn", "mdri_drivers"]].assign(
+        v11=[sa["llm_tags"].iloc[i] for i in broken], v12=[sb["llm_tags"].iloc[i] for i in broken])
+        .sample(min(n_show, len(broken)), random_state=seed))
+
+    odd = odd_one_out(with_tags(S[S["group"].notna()], PV, lib))
+    b = buckets(sb, odd)
+    u = sb[b == "unexplained"]
+    print(f"UNEXPLAINED under {PV}: {len(u)} of {len(sb)} responses ({len(u) / len(sb):.1%}), "
+          f"{len(u) / max(1, int((b != 'agree').sum())):.0%} of all disagreements")
+
+    def sig(a, c):
+        a, c = set(_d(a)), set(_d(c))
+        return (", ".join(sorted(a - c)) or "-", ", ".join(sorted(c - a)) or "-")
+    sigs = pd.Series([sig(a, c) for a, c in zip(u["mdri_drivers"], u["llm_tags"])])
+    top = sigs.value_counts().head(15)
+    display(pd.DataFrame({"MDRi only": [k[0] for k in top.index], "PS only": [k[1] for k in top.index],
+                          "responses": top.values, "share of unexplained": (top.values / len(u)).round(3)}))
+    for k in top.index[:5]:
+        ex = u[[s_ == k for s_ in sigs]]
+        print(f"--- MDRi only [{k[0]}] vs PS only [{k[1]}]")
+        display(ex[["verbatim", "no_qtn", "mdri_drivers", "llm_tags"]].sample(min(6, len(ex)), random_state=seed))
+    print("note: 'MDRi inconsistent' can only be judged on texts that repeat 3+ times, so it is a floor, not a measure.")
+
+
+inspect_half("dev")
