@@ -528,7 +528,7 @@ depth_checks(audit_dev)
 
 
 # %% 14. Where does PS add 2.5 / 2.4 / 4.3 that MDRi does not tag? (service-keyed slice, unexplained bucket; no PS calls)
-COMPOUND_RE = r"(金融|銀行|投資|理財|保險|整體|各項|各類|多種|跨境|電話|網上|網絡|數碼|專業)服務|financial services|banking services"
+COMPOUND_RE = r"(?:金融|銀行|投資|理財|保險|整體|各項|各類|多種|跨境|電話|網上|網絡|數碼|專業)服務|financial services|banking services"
 
 
 def added_code_samples(audit, codes=("2.5", "2.4", "4.3"), version=PV, n=10, seed=0):
@@ -542,3 +542,41 @@ def added_code_samples(audit, codes=("2.5", "2.4", "4.3"), version=PV, n=10, see
 
 
 added_code_samples(audit_dev)
+
+
+# %% 15. Why does PS add 2.5, 2.4 and 4.3? Three tests on the audit trail (no PS calls)
+SPEED_RE = r"快|慢|速度|即時|等候|等待|時間|回覆|回复|回應|反應|quick|fast|slow|wait|prompt|respon"
+PRO_RE = r"專業|专业|professional|expert"
+
+
+def why_added(audit, version=PV, base=PV_BASE):
+    svc = audit[audit["group"] == "service"]
+    M, P = svc["mdri"].map(_codes), svc[version].map(_codes)
+
+    # 1) does MDRi drop the general service code (2.5) when the text has other themes?
+    has25 = P.map(lambda x: "2.5" in x)
+    k = P[has25].map(len).clip(upper=4)
+    agree = [("2.5" in m) for m in M[has25]]
+    print(f"--- service slice, {int(has25.sum())} responses where {version} tagged 2.5: how often MDRi also has 2.5, by number of {version} codes")
+    display(pd.DataFrame({"n_codes": k.values, "mdri_has_2.5": agree}).groupby("n_codes")["mdri_has_2.5"].agg(["mean", "size"]).round(3))
+
+    # 2) speed wording: who tags it as 2.4, and what does MDRi use instead?
+    sp = svc["verbatim"].str.contains(SPEED_RE, case=False, regex=True)
+    print(f"--- texts with speed / waiting wording ({int(sp.sum())} responses): share tagged with each code")
+    display(pd.DataFrame({c: {"MDRi": M[sp].map(lambda x: c in x).mean(), version: P[sp].map(lambda x: c in x).mean()}
+                          for c in ["2.4", "4.5", "4.1", "4.2", "4.3"]}).round(3))
+    added = sp & P.map(lambda x: "2.4" in x) & M.map(lambda x: "2.4" not in x)
+    c = Counter()
+    for m in M[added]:
+        c.update(m)
+    print(f"--- {int(added.sum())} speed-wording responses where PS has 2.4 and MDRi does not: MDRi's codes on them")
+    display(pd.Series(c).sort_values(ascending=False).head(8).rename("responses").to_frame())
+
+    # 3) "professional" wording and 4.3
+    pro = svc["verbatim"].str.contains(PRO_RE, case=False, regex=True)
+    print(f"--- texts with 專業 / professional ({int(pro.sum())} responses): share tagged with each code")
+    display(pd.DataFrame({c: {"MDRi": M[pro].map(lambda x: c in x).mean(), version: P[pro].map(lambda x: c in x).mean()}
+                          for c in ["4.3", "1.14", "1.15", "2.5"]}).round(3))
+
+
+why_added(audit_dev)
