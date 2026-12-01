@@ -418,3 +418,31 @@ def audit_trail(split_name="dev", path=None):
 
 audit_dev = audit_trail("dev")
 # later, once the TEST run is done:  audit_test = audit_trail("test")
+
+
+# %% 11. Code-pair patterns per bucket, from the audit trail of block 10 (no PS calls, nothing to photograph)
+import re
+
+
+def _codes(x):
+    return set(re.findall(r"(\d\.\d+)", str(x)))          # works on a dict or on its text form
+
+
+def bucket_signatures(audit, version=PV, top=12, examples=3, seed=0):
+    col = "bucket_" + version
+    d = audit[audit[col] != "agree"].copy()
+    pairs = [(", ".join(sorted(_codes(a) - _codes(c))) or "-", ", ".join(sorted(_codes(c) - _codes(a))) or "-")
+             for a, c in zip(d["mdri"], d[version])]
+    d["MDRi only"], d["PS only"] = [p[0] for p in pairs], [p[1] for p in pairs]
+    d["short"] = d["verbatim"].str.len() <= 15
+    for b, g in d.groupby(col):
+        print(f"=== {b}: {len(g)} responses ({len(g) / len(audit):.1%} of all), {g['short'].mean():.0%} are 15 characters or fewer")
+        t = g.groupby(["MDRi only", "PS only"]).size().sort_values(ascending=False).head(top)
+        display(t.rename("responses").reset_index().assign(share=lambda x: (x["responses"] / len(g)).round(3)))
+        for (m, p) in list(t.index)[:4]:
+            ex = g[(g["MDRi only"] == m) & (g["PS only"] == p)]
+            print(f"  e.g. MDRi only [{m}] vs PS only [{p}]")
+            display(ex[["verbatim", "no_qtn", "no_qtn_detail", "mdri", version]].sample(min(examples, len(ex)), random_state=seed))
+
+
+bucket_signatures(audit_dev)
