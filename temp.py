@@ -486,3 +486,42 @@ def follow_ups(audit, version=PV, base=PV_BASE):
 
 
 follow_ups(audit_dev)
+
+
+# %% 13. Is PS simply tagging more codes than MDRi? (no PS calls, uses the audit trail)
+def depth_checks(audit, version=PV, base=PV_BASE, seed=0):
+    n_m = audit["mdri"].map(lambda x: len(_codes(x)))
+    n_b, n_v = audit[base].map(lambda x: len(_codes(x))), audit[version].map(lambda x: len(_codes(x)))
+    L = pd.cut(audit["verbatim"].str.len(), [0, 15, 40, 10_000], labels=["<=15 chars", "16-40", ">40"])
+    print("--- average number of codes per response")
+    out = pd.DataFrame({"MDRi": n_m, base: n_b, version: n_v})
+    display(pd.concat({"all": out.mean().to_frame().T.rename(index={0: "all"}),
+                       "by group": out.groupby(audit["group"]).mean(),
+                       "by length": out.groupby(L, observed=True).mean()}).droplevel(0).round(2))
+    print(f"--- {version} vs MDRi, number of codes: more {(n_v > n_m).mean():.1%} | same {(n_v == n_m).mean():.1%} | fewer {(n_v < n_m).mean():.1%}")
+
+    # does a neutral, service-only verdict go to 2.5 or 5.2 in MDRi? (the decider for the 5.2 vs 2.5 convention)
+    only25 = audit[audit[version].map(_codes).eq({"2.5"}) & audit[version].map(lambda x: _sent(x, "2.5") == "neutral")]
+    print(f"--- {version} tagged only 2.5 with neutral sentiment: {len(only25)} responses. What MDRi has on them:")
+    display(only25["mdri"].map(lambda x: ", ".join(sorted(_codes(x)))).value_counts().head(8).rename("responses").to_frame()
+            .assign(share=lambda x: (x["responses"] / len(only25)).round(3)))
+
+    # is the over-tagging only a feature of the service-keyed slice?
+    u = audit[audit["bucket_" + version] == "unexplained"]
+    rows = []
+    for code in ["2.5", "2.4", "2.1", "2.3", "4.3", "3.5", "3.7", "1.12", "4.4"]:
+        for g, gg in u.groupby("group"):
+            add = int(sum(code in _codes(b) and code not in _codes(a) for a, b in zip(gg["mdri"], gg[version])))
+            mis = int(sum(code in _codes(a) and code not in _codes(b) for a, b in zip(gg["mdri"], gg[version])))
+            rows.append({"code": code, "group": g, "PS adds": add, "PS misses": mis, "net": add - mis,
+                         "net per 100 responses": round(100 * (add - mis) / max(1, int((audit["group"] == g).sum())), 1)})
+    print("--- unexplained: net over-tagging by group (service = service-keyed slice, control = random slice)")
+    display(pd.DataFrame(rows).pivot(index="code", columns="group", values=["net", "net per 100 responses"]))
+
+    for code in ["1.12", "3.7"]:
+        ex = u[[(code in _codes(b)) and (code not in _codes(a)) for a, b in zip(u["mdri"], u[version])]]
+        print(f"--- PS added {code}, MDRi did not: {len(ex)} responses")
+        display(ex[["verbatim", "no_qtn", "no_qtn_detail", "mdri", version]].sample(min(8, len(ex)), random_state=seed))
+
+
+depth_checks(audit_dev)
