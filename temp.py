@@ -525,3 +525,20 @@ def depth_checks(audit, version=PV, base=PV_BASE, seed=0):
 
 
 depth_checks(audit_dev)
+
+
+# %% 14. Where does PS add 2.5 / 2.4 / 4.3 that MDRi does not tag? (service-keyed slice, unexplained bucket; no PS calls)
+COMPOUND_RE = r"(金融|銀行|投資|理財|保險|整體|各項|各類|多種|跨境|電話|網上|網絡|數碼|專業)服務|financial services|banking services"
+
+
+def added_code_samples(audit, codes=("2.5", "2.4", "4.3"), version=PV, n=10, seed=0):
+    u = audit[(audit["bucket_" + version] == "unexplained") & (audit["group"] == "service")]
+    for code in codes:
+        ex = u[[(code in _codes(b)) and (code not in _codes(a)) for a, b in zip(u["mdri"], u[version])]]
+        comp = ex["verbatim"].str.contains(COMPOUND_RE, case=False, regex=True)
+        print(f"--- PS added {code}, MDRi did not: {len(ex)} responses in the service slice; "
+              f"{comp.mean():.0%} contain 服務 inside a compound like 金融服務 / 銀行服務 / 整體服務")
+        display(ex[["verbatim", "no_qtn", "no_qtn_detail", "mdri", version]].sample(min(n, len(ex)), random_state=seed))
+
+
+added_code_samples(audit_dev)
