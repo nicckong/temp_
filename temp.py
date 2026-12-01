@@ -446,3 +446,43 @@ def bucket_signatures(audit, version=PV, top=12, examples=3, seed=0):
 
 
 bucket_signatures(audit_dev)
+
+
+# %% 12. Follow-ups from the audit trail (no PS calls): the unexplained bucket, over- vs under-tagging, 5.2 vs 2.5, 4.3 on service texts
+def _sent(x, code):
+    m = re.search(rf"'{re.escape(code)}': '(\w+)'", str(x))
+    return m.group(1) if m else None
+
+
+def follow_ups(audit, version=PV, base=PV_BASE):
+    col = "bucket_" + version
+    d = audit[audit[col] != "agree"].copy()
+    M, P = d["mdri"].map(_codes), d[version].map(_codes)
+    d["kind"] = np.select([(M < P), (P < M)], ["PS adds codes", "PS misses codes"], "swap or mixed")
+    print("--- how the disagreements look, by bucket (share of the bucket's responses)")
+    display(pd.crosstab(d[col], d["kind"], normalize="index").round(3).join(d[col].value_counts().rename("n")))
+
+    u = d[d[col] == "unexplained"]
+    cm, cp = Counter(), Counter()
+    for a, b in zip(u["mdri"].map(_codes), u[version].map(_codes)):
+        cm.update(a - b)
+        cp.update(b - a)
+    print(f"--- unexplained ({len(u)} responses): codes PS adds that MDRi lacks | codes MDRi has that PS misses")
+    display(pd.DataFrame({"PS adds": pd.Series(cp), "PS misses": pd.Series(cm)}).fillna(0).astype(int)
+            .sort_values("PS adds", ascending=False).head(15))
+    print("(for the pair-by-pair view with examples:  bucket_signatures(audit[audit['bucket_v12'] == 'unexplained']) )")
+
+    both = d[(d["mdri"].map(_codes) == {"5.2"}) & (d[version].map(_codes) == {"2.5"})]
+    rev = d[(d["mdri"].map(_codes) == {"2.5"}) & (d[version].map(_codes) == {"5.2"})]
+    print(f"--- 5.2 vs 2.5: MDRi 5.2 / PS 2.5 = {len(both)}, MDRi 2.5 / PS 5.2 = {len(rev)}; sentiment on MDRi's tag")
+    display(pd.DataFrame({"MDRi 5.2, PS 2.5": both["mdri"].map(lambda x: _sent(x, "5.2")).value_counts(),
+                          "MDRi 2.5, PS 5.2": rev["mdri"].map(lambda x: _sent(x, "2.5")).value_counts()}).fillna(0).astype(int))
+
+    svc = audit["verbatim"].str.contains(SERVICE_RE, case=False, regex=True)
+    print(f"--- 4.3 on service texts ({int(svc.sum())} responses): share tagged with 4.3")
+    display(pd.Series({"MDRi": audit.loc[svc, "mdri"].map(lambda x: "4.3" in _codes(x)).mean(),
+                       base: audit.loc[svc, base].map(lambda x: "4.3" in _codes(x)).mean(),
+                       version: audit.loc[svc, version].map(lambda x: "4.3" in _codes(x)).mean()}).round(3).to_frame("share"))
+
+
+follow_ups(audit_dev)
