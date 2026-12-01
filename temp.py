@@ -357,3 +357,64 @@ def inspect_half(split_name="dev", n_show=25, seed=0):
 
 
 inspect_half("dev")
+
+
+# %% 9. Three quick checks on one half: MDRi vs v11 vs v12 code shares (no PS calls)
+def _aligned(split_name):
+    """Responses that have both v11 and v12 tags, as two row-aligned tables (v11, v12)."""
+    lib = load_library()
+    rows = S[S["split"] == split_name].reset_index(drop=True)
+    ok = (score(rows, PV_BASE, lib)["llm_tags"].notna() & score(rows, PV, lib)["llm_tags"].notna()).values
+    rows = rows[ok].reset_index(drop=True)
+    a, b = score(rows, PV_BASE, lib).reset_index(drop=True), score(rows, PV, lib).reset_index(drop=True)
+    assert len(a) == len(b) == len(rows) and (a["verbatim"].values == b["verbatim"].values).all(), "rows not lined up"
+    return lib, rows, a, b
+
+
+def _share(tags, code, m):
+    return round(float(np.mean([code in _d(x) for x in tags[m]])), 3) if m.sum() else float("nan")
+
+
+def code_share_checks(split_name="dev"):
+    _, _, sa, sb = _aligned(split_name)
+    v = sa["verbatim"]
+
+    def check(label, mask, codes):
+        print(f"--- {label}: {int(mask.sum())} responses (share tagged with each code)")
+        display(pd.DataFrame({c: {"MDRi": _share(sa["mdri_drivers"], c, mask),
+                                  PV_BASE: _share(sa["llm_tags"], c, mask),
+                                  PV: _share(sb["llm_tags"], c, mask)} for c in codes}))
+    svc = v.str.contains(SERVICE_RE, case=False, regex=True).values
+    check("service texts", svc, ["2.4", "2.5", "4.1", "4.3"])
+    check("short generic service verdicts (15 chars or fewer)", svc & (v.str.len() <= 15).values, ["2.5", "4.1", "4.3"])
+    check("interface / user friendly", v.str.contains("介面|界面|interface|user.?friendly", case=False, regex=True).values,
+          ["2.1", "2.3"])
+
+
+code_share_checks("dev")
+
+
+# %% 10. Audit trail: one row per response with both versions' tags, the status and the bucket (the way back later)
+# Contains customer verbatims: keep the CSV local, do not upload it or paste it into chats.
+def audit_trail(split_name="dev", path=None):
+    lib, rows, sa, sb = _aligned(split_name)
+    odd = odd_one_out(with_tags(S[S["group"].notna()], PV, lib))
+    e11, e12 = sa["exact_match"].astype(int).values, sb["exact_match"].astype(int).values
+    status = np.select([(e11 == 0) & (e12 == 1), (e11 == 1) & (e12 == 0), (e11 == 1) & (e12 == 1)],
+                       ["fixed by v12", "broken by v12", "right in both"], "wrong in both")
+    out = pd.DataFrame({
+        "split": split_name, "group": rows["group"].values, "verbatim": sa["verbatim"].values,
+        "no_qtn": sa["no_qtn"].values, "no_qtn_detail": sa["no_qtn_detail"].values,
+        "mdri": sa["mdri_drivers"].astype(str).values,
+        PV_BASE: sa["llm_tags"].astype(str).values, PV: sb["llm_tags"].astype(str).values,
+        "status": status, "bucket_" + PV_BASE: buckets(sa, odd).values, "bucket_" + PV: buckets(sb, odd).values,
+        "mdri_share": rows["mdri_share"].values})
+    path = path or f"v12_audit_{split_name}.csv"
+    out.to_csv(path, index=False, encoding="utf-8-sig")
+    print(f"{len(out)} rows written to {path}")
+    print(out["status"].value_counts().to_string())
+    return out
+
+
+audit_dev = audit_trail("dev")
+# later, once the TEST run is done:  audit_test = audit_trail("test")
