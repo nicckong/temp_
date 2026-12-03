@@ -580,3 +580,43 @@ def why_added(audit, version=PV, base=PV_BASE):
 
 
 why_added(audit_dev)
+
+
+# %% Block 16: split the unexplained bucket by code overlap (test half)
+a = audit_test if "audit_test" in globals() else audit_trail("test")
+u = a[a.bucket_v12 == "unexplained"].copy()
+m = u.mdri.map(lambda x: set(_codes(x)))
+p = u.v12.map(lambda x: set(_codes(x)))
+
+def kind(mi, pi):
+    if not (mi & pi): return "disjoint (no shared code)"
+    if mi < pi:       return "PS adds codes on top of MDRi"
+    if pi < mi:       return "PS misses a code MDRi has"
+    return "both have codes the other lacks"
+
+u["overlap"] = [kind(x, y) for x, y in zip(m, p)]
+print(f"n unexplained = {len(u)}")
+print((u.overlap.value_counts(normalize=True) * 100).round(1))
+print("\nPoints of ALL responses (x ~25):")
+print((u.overlap.value_counts(normalize=True) * 25).round(1))
+
+
+# %% Block 17: how much of the unexplained bucket is a known boundary clash?
+PAIRS = {frozenset(p) for p in [
+    ("4.1","4.3"), ("3.3","3.6"),
+    ("1.14","1.15"), ("1.14","1.2"), ("1.15","1.2"),
+    ("2.4","4.5"), ("2.4","4.1"), ("4.5","4.1"),
+    ("2.5","5.2"), ("4.3","1.14"),
+]}
+
+def boundary(mi, pi):
+    mo, po = mi - pi, pi - mi
+    if not mo or not po:               # subset cases: one side only adds/misses
+        return False
+    return (all(any(frozenset((a, b)) in PAIRS for b in po) for a in mo) and
+            all(any(frozenset((a, b)) in PAIRS for a in mo) for b in po))
+
+u["boundary"] = [boundary(x, y) for x, y in zip(m, p)]
+print(pd.crosstab(u.overlap, u.boundary, normalize="all").mul(25).round(1))
+print("\nTotal points that are a known boundary clash:",
+      round(u.boundary.mean() * 25, 1))
