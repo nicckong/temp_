@@ -620,3 +620,47 @@ u["boundary"] = [boundary(x, y) for x, y in zip(m, p)]
 print(pd.crosstab(u.overlap, u.boundary, normalize="all").mul(25).round(1))
 print("\nTotal points that are a known boundary clash:",
       round(u.boundary.mean() * 25, 1))
+
+# %% Block 18: MDRi-only pair extract (4.1 vs 4.3, 3.3 vs 3.6): do they appear together, or mostly one or the other?
+# MDRi tags only, no PS calls. The CSVs contain customer verbatims: keep them local.
+def extract_pair(df, a, b, tags_col="mdri_drivers", n_per_group=30, seed=1, path=None,
+                 period_col="year_default_dimension"):
+    name_to_code = {v.lower(): k for k, v in SUBDRIVER_NAMES.items()}     # accepts codes or sub-driver names
+    codes = df[tags_col].map(lambda x: {name_to_code.get(str(k).lower(), str(k)) for k in (to_dict(x) or {})})
+    has_a, has_b = codes.map(lambda c: a in c), codes.map(lambda c: b in c)
+    group = pd.Series(np.select([has_a & has_b, has_a, has_b], ["both", f"only {a}", f"only {b}"], "neither"),
+                      index=df.index)
+
+    def stats(m):
+        n, na, nb, nab = int(m.sum()), int(has_a[m].sum()), int(has_b[m].sum()), int((has_a & has_b)[m].sum())
+        either = na + nb - nab
+        return {"responses": n, f"only {a}": na - nab, f"only {b}": nb - nab, "both": nab,
+                "both as % of either": round(100 * nab / either, 1) if either else np.nan,
+                "times vs chance": round(nab * n / (na * nb), 2) if na and nb else np.nan}
+
+    tables = {"all": stats(pd.Series(True, index=df.index))}
+    for col in [period_col, "no_qtn"]:                                    # MDRi: manual to 2025 1H, AI after
+        if col in df.columns:
+            for value in df[col].dropna().unique():
+                tables[f"{col} = {value}"] = stats(df[col] == value)
+    summary = pd.DataFrame(tables).T
+    print(f"--- MDRi {a} {SUBDRIVER_NAMES.get(a, '')} vs {b} {SUBDRIVER_NAMES.get(b, '')}")
+    display(summary)
+
+    # one row per unique text + question context, then a sample from each group
+    keep = [c for c in ["verbatim", "no_qtn", "no_qtn_detail", period_col] if c in df.columns]
+    d = df[keep].assign(group=group, mdri=codes.map(lambda c: ", ".join(sorted(c))))
+    d = d[d["group"] != "neither"]
+    d = d.drop_duplicates([c for c in ["verbatim", "no_qtn_detail", "group"] if c in d.columns])
+    out = pd.concat([g.sample(min(n_per_group, len(g)), random_state=seed) for _, g in d.groupby("group")])
+    out["your_call"] = ""                                                 # a | b | both | cannot tell
+    review = out.drop(columns=["group", "mdri"]).sample(frac=1, random_state=seed)   # blind: no MDRi answer shown
+    path = path or OUTPUT_DIR / f"pair_{a}_vs_{b}".replace(".", "_")
+    review.to_csv(f"{path}_review.csv", index_label="row_id", encoding="utf-8-sig")
+    out[["group", "mdri"]].to_csv(f"{path}_key.csv", index_label="row_id", encoding="utf-8-sig")
+    print(f"{len(review)} rows to review: {path}_review.csv | MDRi answers: {path}_key.csv (open after)")
+    return summary
+
+
+pair_41_43 = extract_pair(scored_u, "4.1", "4.3")
+pair_33_36 = extract_pair(scored_u, "3.3", "3.6")
