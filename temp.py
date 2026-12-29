@@ -33,10 +33,25 @@ NEW_BRAND = {"1.31": "Reliable", "1.32": "Capable", "1.33": "Partner",
 OLD_BRAND = {"1.11", "1.12", "1.13", "1.14", "1.15", "1.2"}
 
 _g = clean_tags.__globals__                      # the namespace the validation function actually reads
-_g["SUBDRIVER_NAMES"].update(NEW_BRAND)          # old names stay, so MDRi history still reads
-_g["SUBDRIVER_TO_DRIVER"].update({c: "1" for c in NEW_BRAND})
-_g["VALID_SUBDRIVERS"].update(NEW_BRAND)
-_g["PROMPT_CODES"] = (set(_g["PROMPT_CODES"]) - OLD_BRAND) | set(NEW_BRAND)
+print("code-list names visible to clean_tags:",
+      sorted(k for k in _g if "SUBDRIVER" in k or "PROMPT_CODES" in k or "VALID" in k))
+# touch only the names that exist in this kernel; old names stay so MDRi history still reads
+if isinstance(_g.get("SUBDRIVER_NAMES"), dict):
+    _g["SUBDRIVER_NAMES"].update(NEW_BRAND)
+if isinstance(_g.get("SUBDRIVER_TO_DRIVER"), dict):
+    _g["SUBDRIVER_TO_DRIVER"].update({c: "1" for c in NEW_BRAND})
+if "VALID_SUBDRIVERS" in _g:
+    _g["VALID_SUBDRIVERS"] = set(_g["VALID_SUBDRIVERS"]) | set(NEW_BRAND)
+if "PROMPT_CODES" in _g:
+    _g["PROMPT_CODES"] = (set(_g["PROMPT_CODES"]) - OLD_BRAND) | set(NEW_BRAND)
+
+# one names table for this script, whatever the kernel calls it
+CODE_NAMES = {}
+for _src in (_g, globals()):
+    if isinstance(_src.get("SUBDRIVER_NAMES"), dict):
+        CODE_NAMES.update(_src["SUBDRIVER_NAMES"])
+CODE_NAMES.update(NEW_BRAND)
+print("code names found:", len(CODE_NAMES))
 
 assert clean_tags({"1.34": "positive"})[0] and clean_tags({"1.15": "positive"})[0] is None
 prompt_text = open(PROMPT_V13, encoding="utf-8").read()
@@ -48,7 +63,7 @@ V13_JSONL = OUTPUT_DIR / f"ps_snps_{PV}.txt"
 
 # %% 2. Pick the four groups and draw the sample (no PS calls)
 # CHECK the printed values: each group must list what you expect.
-_name_to_code = {v.lower(): k for k, v in _g["SUBDRIVER_NAMES"].items()}
+_name_to_code = {v.lower(): k for k, v in CODE_NAMES.items()}
 
 
 def codes_of(x):
@@ -189,7 +204,7 @@ display(pair_table(rows["verbatim"].str.contains("專業|专业", regex=True).fi
 pairs = [(a, b) for i in np.where(ok)[0]
          for a in mdri[i] & OLD_BRAND for b in (P[PV][i] & set(NEW_BRAND) or {"(no Brand code)"})]
 x = pd.DataFrame(pairs, columns=["old", "new"])
-x["old"] = x["old"].map(lambda c: f"{c} {_g['SUBDRIVER_NAMES'].get(c, c)}")
+x["old"] = x["old"].map(lambda c: f"{c} {CODE_NAMES.get(c, c)}")
 x["new"] = x["new"].map(lambda c: f"{c} {NEW_BRAND.get(c, '')}".strip())
 display(pd.crosstab(x["old"], x["new"]))
 
